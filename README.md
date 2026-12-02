@@ -14,6 +14,9 @@
 | 项目原有资料（4 份） | [docs/项目原有资料/](退货验收与售后协同/docs/项目原有资料) | — |
 | MVP 原型源码 + 事实库 | [src/](退货验收与售后协同/src) | [MVP 演示站](https://returns-mvp.app.workbuddy.host/?sharecode=CRDF2OOZ6U) |
 | Issue / PR 提交截图 | [docs/提交截图/](退货验收与售后协同/docs/提交截图) | [Issue #2](https://github.com/DianaCheng817/DianaCheng/issues/2) ｜ [PR #1](https://github.com/DianaCheng817/DianaCheng/pull/1) |
+| 报价包（成本拆解/人天/Token/部署/ROI/报价单，7 表） | [docs/报价/万象优选退货项目_完整报价包.xlsx](退货验收与售后协同/docs/报价/万象优选退货项目_完整报价包.xlsx) | — |
+| 项目报价册（一页纸+成本拆解+单价推导） | [docs/报价/退货验收与售后协同_项目报价(三合一).xlsx](退货验收与售后协同/docs/报价/退货验收与售后协同_项目报价(三合一).xlsx) | — |
+| 练1 成本拆解 / 练2 单价推导 | [docs/报价/](退货验收与售后协同/docs/报价) | — |
 
 调研智能体（知识库问答 + RAG 检索 + Harness 评分）已独立部署，可在线提问：
 
