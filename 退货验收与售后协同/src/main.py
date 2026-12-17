@@ -1,5 +1,15 @@
-"""万象优选 · 退货验收与售后协同 — MVP 原型（训练数据）"""
-import json, os, re
+"""万象优选 · 退货验收与售后协同 — MVP 原型（训练数据 + RAG 大模型问答）
+
+模型接入说明（符合性评价「智能体本质」三要素之一）：
+  本服务通过 LiteLLM（课程六框架之一）统一接入大模型，支持多种后端：
+    - 云端：设置 MODEL_API_KEY + MODEL_NAME（如 deepseek/deepseek-chat、openai/gpt-4o-mini）
+    - 本地：设置 MODEL_NAME=ollama/llama3（本地 Ollama 无需 key）
+  检索层先用关键词+同义词+二元组从 35 条访谈事实中召回证据，再由大模型
+  基于证据生成答案；无依据时拒答。若未配置任何模型凭据，自动降级为
+  「证据模板」模式并在返回值中显式标注 mode=template，绝不伪装成模型生成。
+  每次调用（含成功/降级）均写入 logs/model_calls.jsonl，供核验真实调用。
+"""
+import json, os, re, time, uuid, traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -11,6 +21,134 @@ BASE = Path(__file__).resolve().parent
 with (BASE / "data" / "facts.json").open(encoding="utf-8") as fp:
     FACT_LIST = json.load(fp)["facts"]
 FACT_INDEX = {f["id"].replace("ecommerce-returns-", ""): f for f in FACT_LIST}
+
+# ---------- 模型接入配置（LiteLLM 统一网关）----------
+MODEL_NAME = os.environ.get("MODEL_NAME", "")            # 如 deepseek/deepseek-chat、ollama/llama3
+MODEL_API_KEY = os.environ.get("MODEL_API_KEY", "")      # 云端模型密钥；本地 Ollama 可留空
+MODEL_API_BASE = os.environ.get("MODEL_API_BASE", "")    # 可选：自定义兼容端点（如本地 vLLM）
+MODEL_MAX_TOKENS = int(os.environ.get("MODEL_MAX_TOKENS", "512"))
+MODEL_TEMPERATURE = float(os.environ.get("MODEL_TEMPERATURE", "0.2"))
+LOG_DIR = BASE / "logs"
+LOG_FILE = LOG_DIR / "model_calls.jsonl"
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+try:
+    from litellm import completion as _litellm_completion
+    LITELLM_AVAILABLE = True
+except Exception:  # 依赖未安装时不影响服务启动，走原生兼容调用或模板模式
+    _litellm_completion = None
+    LITELLM_AVAILABLE = False
+
+import urllib.request as _urlreq  # 原生 OpenAI 兼容端点回退（无需第三方依赖）
+
+
+def model_enabled() -> bool:
+    """是否已具备真实模型调用条件。"""
+    if not MODEL_NAME:
+        return False
+    # litellm 可用，或 ollama 本地模型（走原生兼容调用）均视为已接入
+    return LITELLM_AVAILABLE or MODEL_NAME.startswith("ollama/") or bool(MODEL_API_KEY)
+
+
+def _native_ollama_chat(messages: list) -> str:
+    """原生调用 Ollama /api/chat（litellm 不可用时的等价回退，真实模型推理）。"""
+    endpoint = (MODEL_API_BASE or "http://localhost:11434").rstrip("/")
+    if endpoint.endswith("/v1"):
+        endpoint = endpoint[:-3]
+    raw_model = MODEL_NAME.split("/", 1)[-1] if MODEL_NAME.startswith("ollama/") else MODEL_NAME
+    payload = json.dumps({
+        "model": raw_model, "messages": messages, "stream": False,
+        "think": False,
+        "options": {"temperature": MODEL_TEMPERATURE, "num_predict": MODEL_MAX_TOKENS},
+    }).encode("utf-8")
+    req = _urlreq.Request(endpoint + "/api/chat", data=payload,
+                          headers={"Content-Type": "application/json"})
+    with _urlreq.urlopen(req, timeout=120) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    msg = data.get("message", {})
+    return (msg.get("content") or "").strip()
+
+
+def _write_call_log(rec: dict):
+    """追加一条调用日志（JSONL），作为真实调用的核验证据。"""
+    try:
+        with LOG_FILE.open("a", encoding="utf-8") as fp:
+            fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass  # 日志失败不影响主流程
+
+
+SYSTEM_PROMPT = (
+    "你是「退货验收与售后协同」项目的知识问答助手。只能依据用户提供的"
+    "「证据事实」回答，不得编造证据之外的内容。回答要求："
+    "1) 先给一句明确结论；2) 用 2-4 条要点说明，每条末尾用 [事实编号] 标注来源；"
+    "3) 若证据不足以回答，直接说「依据现有访谈事实无法回答」，不要推测；"
+    "4) 涉及退款、欺诈认定时提醒需人工签核，系统只做只读解释。"
+)
+
+
+def build_context(hits: list) -> str:
+    lines = []
+    for h in hits:
+        lines.append(f"- [{h['fact_id']}] {h['text']}（角色：{h.get('role','')}）")
+    return "\n".join(lines)
+
+
+def call_model(question: str, hits: list) -> dict:
+    """用检索到的证据作为上下文，调用真实大模型生成答案，并返回调用元信息。"""
+    call_id = uuid.uuid4().hex[:12]
+    started = time.time()
+    ctx = build_context(hits)
+    user_prompt = f"用户问题：{question}\n\n证据事实：\n{ctx}\n\n请依据上述证据作答。"
+    base = {
+        "call_id": call_id, "ts": datetime.now().isoformat(timespec="seconds"),
+        "model": MODEL_NAME or None, "question": question,
+        "evidence_ids": [h["fact_id"] for h in hits],
+    }
+    if not model_enabled():
+        rec = {**base, "mode": "template", "ok": False,
+               "reason": "MODEL_NAME 未配置或 litellm 不可用", "latency_ms": 0}
+        _write_call_log(rec)
+        return {"answer": "", "mode": "template", "meta": rec}
+
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": user_prompt},
+    ]
+    # 选择调用通道：litellm（统一网关）优先；不可用时 ollama 走原生兼容调用
+    use_native = (not LITELLM_AVAILABLE) and MODEL_NAME.startswith("ollama/")
+    try:
+        if use_native:
+            answer = _native_ollama_chat(messages)
+            prompt_tokens = completion_tokens = None
+            channel = "native-ollama"
+        else:
+            kwargs = dict(model=MODEL_NAME, messages=messages,
+                          max_tokens=MODEL_MAX_TOKENS, temperature=MODEL_TEMPERATURE)
+            if MODEL_API_KEY:
+                kwargs["api_key"] = MODEL_API_KEY
+            if MODEL_API_BASE:
+                kwargs["api_base"] = MODEL_API_BASE
+            if MODEL_NAME.startswith("ollama/") and not MODEL_API_BASE:
+                kwargs["api_base"] = "http://localhost:11434"
+                kwargs["think"] = False
+            resp = _litellm_completion(**kwargs)
+            answer = (resp.choices[0].message.content or "").strip()
+            prompt_tokens = getattr(getattr(resp, "usage", None), "prompt_tokens", None)
+            completion_tokens = getattr(getattr(resp, "usage", None), "completion_tokens", None)
+            channel = "litellm"
+        latency = round((time.time() - started) * 1000, 1)
+        rec = {**base, "mode": "llm", "ok": bool(answer), "latency_ms": latency,
+               "channel": channel, "prompt_tokens": prompt_tokens,
+               "completion_tokens": completion_tokens}
+        _write_call_log(rec)
+        return {"answer": answer, "mode": "llm", "meta": rec}
+    except Exception as exc:
+        latency = round((time.time() - started) * 1000, 1)
+        rec = {**base, "mode": "llm_error", "ok": False,
+               "error": f"{type(exc).__name__}: {str(exc)[:200]}", "latency_ms": latency}
+        _write_call_log(rec)
+        return {"answer": "", "mode": "llm_error", "meta": rec}
 
 
 def _cite(fact_id: str):
@@ -178,6 +316,9 @@ SYNONYMS = {
     "卡": ["等待", "排检", "停滞"], "催": ["催问", "状态", "客服"],
     "异常件": ["异常", "不一致", "分派"], "完成": ["到仓", "验收", "到账"], "口径": ["到仓", "验收", "到账"],
     "交接": ["接手", "确认", "待办"], "权限": ["授权", "岗位", "签核"],
+    "流程": ["签收", "排检", "退款", "步骤"], "完整流程": ["签收", "排检", "质检", "退款"],
+    "步骤": ["签收", "排检", "退款"], "签收": ["到仓", "排检", "状态"],
+    "质检": ["排检", "验收", "质检员"], "退款": ["到账", "审批", "退款"],
 }
 MIN_SCORE = 2.4  # 低于该分数视为无依据，避免用弱相关事实回答并列条凑数
 PROJECT_NAME = "退货验收与售后协同"  # 出现在模板化事实里，检索前剔除
@@ -240,9 +381,67 @@ def kb_ask(q: str):
     hits = [{"fact_id": f["id"].replace("ecommerce-returns-", ""), "text": f["text"],
              "role": f["role"], "evidence": f["evidence"]} for _, f in scored[:3]]
     if not hits:
+        rec = {"call_id": uuid.uuid4().hex[:12], "ts": datetime.now().isoformat(timespec="seconds"),
+               "model": MODEL_NAME or None, "question": q, "evidence_ids": [],
+               "mode": "refuse", "ok": True, "reason": "无检索证据，按 f34 口径拒答", "latency_ms": 0}
+        _write_call_log(rec)
         return {"answer": "尚无记录。", "citations": [],
-                "note": "无来源不编造（f34 口径）"}
-    return {"answer": "按知识库检索到的相关记录：", "citations": hits}
+                "note": "无来源不编造（f34 口径）", "mode": "refuse", "call": rec}
+
+    # 证据召回完成 → 调用真实大模型基于证据生成（Lua/模板为降级路径）
+    gen = call_model(q, hits)
+    if gen["mode"] == "llm" and gen["answer"]:
+        answer = gen["answer"]
+        note = "由大模型基于检索证据生成"
+    else:
+        # 降级：仍返回结构化证据，并如实标注未调用模型，绝不伪装
+        answer = "按知识库检索到的相关记录（证据模板，未调用大模型）："
+        note = gen["meta"].get("reason") or gen["meta"].get("error") or "模型不可用"
+    return {"answer": answer, "citations": hits, "note": note,
+            "mode": gen["mode"], "call": gen["meta"]}
+
+
+@app.get("/api/model/info")
+def model_info():
+    """暴露模型接入状态与调用统计，作为符合性核验的可观测证据端点。"""
+    total, ok_llm, templates, errors = 0, 0, 0, 0
+    if LOG_FILE.exists():
+        with LOG_FILE.open(encoding="utf-8") as fp:
+            for line in fp:
+                if not line.strip():
+                    continue
+                total += 1
+                try:
+                    m = json.loads(line).get("mode", "")
+                except Exception:
+                    continue
+                if m == "llm":
+                    ok_llm += 1
+                elif m in ("template", "refuse"):
+                    templates += 1
+                elif m == "llm_error":
+                    errors += 1
+    return {"litellm_available": LITELLM_AVAILABLE, "model": MODEL_NAME or None,
+            "model_configured": model_enabled(), "api_base": MODEL_API_BASE or None,
+            "framework": "LiteLLM", "log_file": str(LOG_FILE.relative_to(BASE)),
+            "calls": {"total": total, "llm_success": ok_llm,
+                      "template_or_refuse": templates, "llm_error": errors}}
+
+
+@app.get("/api/model/calls")
+def model_calls(limit: int = 20):
+    """返回最近 N 条模型调用日志（核验真实调用痕迹）。"""
+    if not LOG_FILE.exists():
+        return []
+    out = []
+    with LOG_FILE.open(encoding="utf-8") as fp:
+        for line in fp:
+            if line.strip():
+                try:
+                    out.append(json.loads(line))
+                except Exception:
+                    pass
+    return out[-limit:]
 
 
 @app.get("/api/facts")
